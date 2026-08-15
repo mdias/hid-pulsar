@@ -688,8 +688,8 @@ static int pulsar_probe(struct hid_device *hdev, const struct hid_device_id *id)
 	return 0;
 
 err_open:
-	cancel_work_sync(&drvdata->power_uevent_work);
 	hid_hw_stop(hdev);
+	cancel_work_sync(&drvdata->power_uevent_work);
 	return ret;
 }
 
@@ -704,8 +704,12 @@ static void pulsar_remove(struct hid_device *hdev)
 	}
 
 	atomic_set(&drvdata->stopping, 1);
+
+	/*
+	 * Drain init_work before the device is torn down.
+	 * It cannot requeue itself because exec_cmd() fails with -ENODEV.
+	 */
 	cancel_delayed_work_sync(&drvdata->init_work);
-	cancel_work_sync(&drvdata->power_uevent_work);
 
 	/* wait for active device i/o (exec_cmd) */
 	mutex_lock(&drvdata->lock_cmd);
@@ -713,6 +717,7 @@ static void pulsar_remove(struct hid_device *hdev)
 	mutex_unlock(&drvdata->lock_cmd);
 
 	hid_hw_stop(hdev);
+	cancel_work_sync(&drvdata->power_uevent_work);
 	mutex_destroy(&drvdata->lock_cmd);
 }
 
