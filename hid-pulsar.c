@@ -718,7 +718,6 @@ static void pulsar_remove(struct hid_device *hdev)
 
 	hid_hw_stop(hdev);
 	cancel_work_sync(&drvdata->power_uevent_work);
-	mutex_destroy(&drvdata->lock_cmd);
 }
 
 static const struct hid_device_id pulsar_table[] = {
