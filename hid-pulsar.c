@@ -71,6 +71,7 @@ struct pulsar_battery {
 	u16 voltage;		/* millivolts */
 	bool conn;
 	bool available;
+	bool refresh;		/* cache invalid, read regardless of age */
 	u64 last_read;
 	u64 last_status;
 };
@@ -279,9 +280,11 @@ static int read_power(struct pulsar_data *drvdata)
 
 	down_write(&drvdata->lock_bat);
 
-	need_status = (now - battery->last_status >= MAX_UNAVAIL_AGE_NS);
+	need_status = battery->refresh ||
+	    (now - battery->last_status >= MAX_UNAVAIL_AGE_NS);
 	need_power = battery->available &&
-	    (now - battery->last_read >= MAX_BATTERY_AGE_NS);
+	    (battery->refresh ||
+	     now - battery->last_read >= MAX_BATTERY_AGE_NS);
 
 	if (!need_status && !need_power)
 		goto unlock;
@@ -299,6 +302,7 @@ static int read_power(struct pulsar_data *drvdata)
 
 		if (!ret) {
 			battery->available = false;
+			battery->refresh = false;
 			goto unlock;
 		}
 
@@ -329,6 +333,7 @@ static int read_power(struct pulsar_data *drvdata)
 	battery->conn = response[7] == 1;
 	battery->voltage = (response[8] << 8) | response[9];
 	battery->last_read = now;
+	battery->refresh = false;
 
 	hid_dbg(drvdata->hdev, "%s: level=%d, conn=%d, voltage=%d\n",
 		__func__, battery->level, battery->conn, battery->voltage);
@@ -399,8 +404,7 @@ static void power_uevent_work_handler(struct work_struct *work)
 		return;
 
 	down_write(&drvdata->lock_bat);
-	drvdata->battery.last_read = 0;
-	drvdata->battery.last_status = 0;
+	drvdata->battery.refresh = true;
 	up_write(&drvdata->lock_bat);
 
 	ret = read_power(drvdata);
@@ -667,6 +671,7 @@ static int pulsar_probe(struct hid_device *hdev, const struct hid_device_id *id)
 	INIT_WORK(&drvdata->power_uevent_work, power_uevent_work_handler);
 	INIT_DELAYED_WORK(&drvdata->init_work, pulsar_init_work);
 	drvdata->init_retries = INIT_RETRIES;
+	drvdata->battery.refresh = true;
 
 	snprintf(drvdata->battery.name, sizeof(drvdata->battery.name),
 		 "pulsar_%s_battery", dev_name(&usbdev->dev));
