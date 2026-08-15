@@ -669,7 +669,7 @@ static int pulsar_probe(struct hid_device *hdev, const struct hid_device_id *id)
 	drvdata->init_retries = INIT_RETRIES;
 
 	snprintf(drvdata->battery.name, sizeof(drvdata->battery.name),
-		 "pulsar_%s_battery", usbdev->devpath);
+		 "pulsar_%s_battery", dev_name(&usbdev->dev));
 
 	ret = hid_hw_start(hdev, HID_CONNECT_DEFAULT);
 	if (ret < 0) {
