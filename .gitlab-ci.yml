@@ -1,0 +1,70 @@
+stages:
+  - build
+
+variables:
+  GIT_DEPTH: "1"
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+.build:
+  stage: build
+  interruptible: true
+  script:
+    - KDIR="$(echo /lib/modules/*/build)"
+    - test -d "$KDIR" || { echo "no kernel headers found"; exit 1; }
+    - echo "building against $KDIR"
+    - make KDIR="$KDIR" -j"$(nproc)"
+    - modinfo hid-pulsar.ko
+  artifacts:
+    name: "hid-pulsar-$CI_JOB_NAME_SLUG"
+    paths:
+      - hid-pulsar.ko
+    expire_in: 1 week
+
+.arch:
+  image: archlinux:base-devel
+  before_script:
+    - pacman -Syu --noconfirm --needed linux-headers
+
+.debian:
+  image: debian:$DEBIAN_RELEASE
+  before_script:
+    - export DEBIAN_FRONTEND=noninteractive
+    - apt-get update
+    - apt-get install -y --no-install-recommends build-essential bc kmod linux-headers-amd64
+
+.ubuntu:
+  image: ubuntu:$UBUNTU_RELEASE
+  before_script:
+    - export DEBIAN_FRONTEND=noninteractive
+    - apt-get update
+    - apt-get install -y --no-install-recommends build-essential bc kmod linux-headers-generic
+
+build:arch:
+  extends: [.build, .arch]
+
+build:debian:
+  extends: [.build, .debian]
+  parallel:
+    matrix:
+      - DEBIAN_RELEASE: [bookworm, trixie]
+
+build:ubuntu:
+  extends: [.build, .ubuntu]
+  parallel:
+    matrix:
+      - UBUNTU_RELEASE: ["24.04"]
+
+build:arch:strict:
+  extends: .arch
+  stage: build
+  interruptible: true
+  script:
+    - KDIR="$(echo /lib/modules/*/build)"
+    - make KDIR="$KDIR" W=1 KCFLAGS="-Werror" -j"$(nproc)"
