@@ -290,8 +290,9 @@ static int read_power(struct pulsar_data *drvdata)
 		goto unlock;
 
 	if (need_status) {
-		ret = read_status(drvdata);
-		if (ret < 0) {
+		const int status = read_status(drvdata);
+		if (status < 0) {
+			ret = status;
 			hid_err(drvdata->hdev,
 				"%s: failed to read status: %d\n",
 				__func__, ret);
@@ -300,7 +301,7 @@ static int read_power(struct pulsar_data *drvdata)
 
 		battery->last_status = now;
 
-		if (!ret) {
+		if (!status) {
 			battery->available = false;
 			battery->refresh = false;
 			goto unlock;
