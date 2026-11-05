@@ -291,6 +291,7 @@ static int read_power(struct pulsar_data *drvdata)
 
 	if (need_status) {
 		const int status = read_status(drvdata);
+
 		if (status < 0) {
 			ret = status;
 			hid_err(drvdata->hdev,
@@ -736,6 +737,8 @@ static const struct hid_device_id pulsar_table[] = {
 	{ HID_USB_DEVICE(USB_VENDOR_ID_KYSONA, USB_DEVICE_ID_KYSONA_M600_DONGLE),
 	  .driver_data = TYPE_KYSONA },
 	{ HID_USB_DEVICE(USB_VENDOR_ID_KYSONA, USB_DEVICE_ID_KYSONA_M600_WIRED),
+	  .driver_data = TYPE_KYSONA },
+	{ HID_USB_DEVICE(USB_VENDOR_ID_KYSONA, USB_DEVICE_ID_KYSONA_M600V2_DONGLE),
 	  .driver_data = TYPE_KYSONA },
 	{ HID_USB_DEVICE(USB_VENDOR_ID_ATK, USB_DEVICE_ID_ATK_VXE_R1_SE_WIRED),
 	  .driver_data = TYPE_ATK },
