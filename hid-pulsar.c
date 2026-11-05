@@ -27,6 +27,7 @@
 #define CMD_TIMEOUT_MSEC 100
 #define MAX_BATTERY_AGE_NS 60000000000ULL	/* 60s */
 #define MAX_UNAVAIL_AGE_NS 5000000000ULL	/* 5s */
+#define AVAIL_POLL_MSEC 5000
 #define INIT_RETRIES 1
 #define INIT_DELAY_MSEC 1000
 
@@ -90,6 +91,7 @@ struct pulsar_data {
 	u8 pending_event;
 	struct work_struct power_uevent_work;
 	struct delayed_work init_work;
+	struct delayed_work avail_work;
 	unsigned int init_retries;
 	atomic_t device_verified;
 	atomic_t stopping;
@@ -270,7 +272,7 @@ static int read_device_info(struct pulsar_data *drvdata, u8 *data)
 static int read_power(struct pulsar_data *drvdata)
 {
 	u64 now;
-	bool need_status, need_power;
+	bool need_status, need_power, was_available;
 	int ret = 0;
 	u8 payload[USB_PAYLOAD_LEN] = { 0 };
 	u8 response[USB_PAYLOAD_LEN];
@@ -279,6 +281,8 @@ static int read_power(struct pulsar_data *drvdata)
 	now = ktime_get_ns();
 
 	down_write(&drvdata->lock_bat);
+
+	was_available = battery->available;
 
 	need_status = battery->refresh ||
 	    (now - battery->last_status >= MAX_UNAVAIL_AGE_NS);
@@ -341,8 +345,36 @@ static int read_power(struct pulsar_data *drvdata)
 		__func__, battery->level, battery->conn, battery->voltage);
 
 unlock:
+	if (!ret && battery->available != was_available)
+		ret = 1;
 	up_write(&drvdata->lock_bat);
 	return ret;
+}
+
+static bool battery_available(struct pulsar_data *drvdata)
+{
+	bool available;
+
+	down_read(&drvdata->lock_bat);
+	available = drvdata->battery.available;
+	up_read(&drvdata->lock_bat);
+
+	return available;
+}
+
+static void schedule_avail_poll(struct pulsar_data *drvdata)
+{
+	schedule_delayed_work(&drvdata->avail_work,
+			      msecs_to_jiffies(AVAIL_POLL_MSEC));
+}
+
+static int refresh_power(struct pulsar_data *drvdata)
+{
+	down_write(&drvdata->lock_bat);
+	drvdata->battery.refresh = true;
+	up_write(&drvdata->lock_bat);
+
+	return read_power(drvdata);
 }
 
 static int battery_get_property(struct power_supply *psy,
@@ -355,8 +387,14 @@ static int battery_get_property(struct power_supply *psy,
 	drvdata = power_supply_get_drvdata(psy);
 
 	ret = read_power(drvdata);
-	if (ret)
+	if (ret < 0)
 		return ret;
+	if (ret > 0) {
+		power_supply_changed(psy);
+		if (!battery_available(drvdata))
+			schedule_avail_poll(drvdata);
+		ret = 0;
+	}
 
 	down_read(&drvdata->lock_bat);
 
@@ -405,11 +443,7 @@ static void power_uevent_work_handler(struct work_struct *work)
 	if (atomic_read(&drvdata->stopping))
 		return;
 
-	down_write(&drvdata->lock_bat);
-	drvdata->battery.refresh = true;
-	up_write(&drvdata->lock_bat);
-
-	ret = read_power(drvdata);
+	ret = refresh_power(drvdata);
 	if (ret < 0) {
 		hid_err(drvdata->hdev, "%s: failed to read power: %d\n",
 			__func__, ret);
@@ -417,6 +451,27 @@ static void power_uevent_work_handler(struct work_struct *work)
 	}
 
 	power_supply_changed(drvdata->battery.ps);
+
+	if (!battery_available(drvdata))
+		schedule_avail_poll(drvdata);
+}
+
+static void avail_work_handler(struct work_struct *work)
+{
+	struct pulsar_data *drvdata;
+	int ret;
+
+	drvdata = container_of(work, struct pulsar_data, avail_work.work);
+
+	if (atomic_read(&drvdata->stopping))
+		return;
+
+	ret = refresh_power(drvdata);
+	if (ret > 0)
+		power_supply_changed(drvdata->battery.ps);
+
+	if (ret < 0 || !battery_available(drvdata))
+		schedule_avail_poll(drvdata);
 }
 
 static int pulsar_raw_event(struct hid_device *hdev,
@@ -623,6 +678,8 @@ register_battery:
 
 	atomic_set(&drvdata->device_verified, 1);
 	hid_info(hdev, "device verified, battery registered\n");
+
+	schedule_delayed_work(&drvdata->avail_work, 0);
 }
 
 static int pulsar_probe(struct hid_device *hdev, const struct hid_device_id *id)
@@ -672,6 +729,7 @@ static int pulsar_probe(struct hid_device *hdev, const struct hid_device_id *id)
 	init_completion(&drvdata->response_ready);
 	INIT_WORK(&drvdata->power_uevent_work, power_uevent_work_handler);
 	INIT_DELAYED_WORK(&drvdata->init_work, pulsar_init_work);
+	INIT_DELAYED_WORK(&drvdata->avail_work, avail_work_handler);
 	drvdata->init_retries = INIT_RETRIES;
 	drvdata->battery.refresh = true;
 
@@ -717,6 +775,7 @@ static void pulsar_remove(struct hid_device *hdev)
 	 * It cannot requeue itself because exec_cmd() fails with -ENODEV.
 	 */
 	cancel_delayed_work_sync(&drvdata->init_work);
+	disable_delayed_work_sync(&drvdata->avail_work);
 
 	/* wait for active device i/o (exec_cmd) */
 	mutex_lock(&drvdata->lock_cmd);
