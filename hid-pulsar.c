@@ -302,6 +302,8 @@ static int read_power(struct pulsar_data *drvdata)
 			goto unlock;
 		}
 
+		ret = 0;
+
 		/* device just became available, force power read */
 		if (!battery->available)
 			need_power = true;
@@ -348,7 +350,7 @@ static int battery_get_property(struct power_supply *psy,
 	drvdata = power_supply_get_drvdata(psy);
 
 	ret = read_power(drvdata);
-	if (ret)
+	if (ret < 0)
 		return ret;
 
 	down_read(&drvdata->lock_bat);
