@@ -25,6 +25,7 @@ Linux kernel module for pulsar gaming mice.
   -M600
 - ATK
   - VXE R1 SE+
+  - Y9 Ultimate
 - VXE
   - Dragonfly R1 Pro
 
