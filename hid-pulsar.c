@@ -19,6 +19,7 @@
  */
 
 #include <linux/hid.h>
+#include <linux/kref.h>
 #include <linux/usb.h>
 #include <linux/power_supply.h>
 #include "hid-ids.h"
@@ -27,6 +28,8 @@
 #define CMD_TIMEOUT_MSEC 100
 #define MAX_BATTERY_AGE_NS 60000000000ULL	/* 60s */
 #define MAX_UNAVAIL_AGE_NS 5000000000ULL	/* 5s */
+#define STATUS_POLL_MSEC 5000
+#define IDLE_MSEC 5000		/* while in use, check for input this often */
 #define INIT_RETRIES 1
 #define INIT_DELAY_MSEC 1000
 
@@ -75,10 +78,32 @@ struct pulsar_battery {
 	u64 last_status;
 };
 
+/* shared->flags */
+#define PULSAR_MONITORING 0	/* status work is active */
+#define PULSAR_ACTIVE 1		/* input seen since the last status work run */
+
+/* state shared by all interfaces of one usb device */
+struct pulsar_shared {
+	struct list_head list;
+	struct usb_device *usbdev;
+	struct kref kref;		/* one per bound interface */
+	spinlock_t lock;		/* protects drvdata */
+	struct pulsar_data *drvdata;	/* command interface, once verified */
+	unsigned long flags;
+};
+
+/* per-interface driver data */
+struct pulsar_iface {
+	struct pulsar_shared *shared;
+	struct pulsar_data *drvdata;	/* command interface only */
+};
+
 struct pulsar_data {
 	struct hid_device *hdev;
+	struct pulsar_shared *shared;
 
 	enum dev_type type;
+	bool wireless;
 
 	spinlock_t raw_event_lock;	/* protects response_buf, pending_event */
 	struct mutex lock_cmd;		/* serializes device command execution */
@@ -89,12 +114,62 @@ struct pulsar_data {
 	u8 pending_event;
 	struct work_struct power_uevent_work;
 	struct delayed_work init_work;
+	struct delayed_work status_work;
+	bool reported_available;	/* availability last announced */
 	unsigned int init_retries;
 	atomic_t device_verified;
 	atomic_t stopping;
 
 	struct pulsar_battery battery;
 };
+
+static LIST_HEAD(pulsar_shared_list);
+static DEFINE_MUTEX(pulsar_shared_mutex);	/* protects pulsar_shared_list */
+
+static struct pulsar_shared *pulsar_shared_get(struct usb_device *usbdev)
+{
+	struct pulsar_shared *shared;
+
+	mutex_lock(&pulsar_shared_mutex);
+
+	list_for_each_entry(shared, &pulsar_shared_list, list) {
+		if (shared->usbdev == usbdev) {
+			kref_get(&shared->kref);
+			goto out;
+		}
+	}
+
+	shared = kzalloc(sizeof(*shared), GFP_KERNEL);
+	if (!shared)
+		goto out;
+
+	shared->usbdev = usbdev;
+	kref_init(&shared->kref);
+	spin_lock_init(&shared->lock);
+	list_add(&shared->list, &pulsar_shared_list);
+
+out:
+	mutex_unlock(&pulsar_shared_mutex);
+	return shared;
+}
+
+static void pulsar_shared_release(struct kref *kref)
+{
+	struct pulsar_shared *shared;
+
+	shared = container_of(kref, struct pulsar_shared, kref);
+	list_del(&shared->list);
+	kfree(shared);
+}
+
+static void pulsar_shared_put(void *data)
+{
+	struct pulsar_shared *shared = data;
+
+	mutex_lock(&pulsar_shared_mutex);
+	kref_put(&shared->kref, pulsar_shared_release);
+	mutex_unlock(&pulsar_shared_mutex);
+}
 
 static u8 calc_checksum(const u8 *data, size_t len)
 {
@@ -415,18 +490,114 @@ static void power_uevent_work_handler(struct work_struct *work)
 	power_supply_changed(drvdata->battery.ps);
 }
 
+/*
+ * The device sends no event when it connects or disconnects (e.g. sleep),
+ * and userspace may stop polling a disconnected battery and rely on change
+ * events instead. Input reports prove the mouse is connected, so the
+ * status is only polled once input stops, until the mouse disconnects.
+ * The next input report restarts this work (see pulsar_input_activity).
+ */
+static void status_work_handler(struct work_struct *work)
+{
+	struct pulsar_data *drvdata;
+	struct pulsar_shared *shared;
+	bool active, available;
+	int ret;
+
+	drvdata = container_of(work, struct pulsar_data, status_work.work);
+	shared = drvdata->shared;
+
+	if (atomic_read(&drvdata->stopping))
+		return;
+
+	active = test_and_clear_bit(PULSAR_ACTIVE, &shared->flags);
+
+	down_write(&drvdata->lock_bat);
+	available = drvdata->battery.available;
+	/* woken up by input, don't wait for the cached status to expire */
+	if (!available)
+		drvdata->battery.last_status = 0;
+	up_write(&drvdata->lock_bat);
+
+	/* input since the last run proves the mouse is still connected */
+	if (available && active) {
+		schedule_delayed_work(&drvdata->status_work,
+				      msecs_to_jiffies(IDLE_MSEC));
+		return;
+	}
+
+	ret = read_power(drvdata);
+
+	down_read(&drvdata->lock_bat);
+	available = drvdata->battery.available;
+	up_read(&drvdata->lock_bat);
+
+	if (ret >= 0 && available != drvdata->reported_available) {
+		drvdata->reported_available = available;
+		power_supply_changed(drvdata->battery.ps);
+	}
+
+	if (ret < 0 || available) {
+		schedule_delayed_work(&drvdata->status_work,
+				      msecs_to_jiffies(STATUS_POLL_MSEC));
+		return;
+	}
+
+	/* disconnected, stop until the next input report */
+	clear_bit(PULSAR_MONITORING, &shared->flags);
+	/* order the clear before the test, pairs with test_and_set_bit */
+	smp_mb__after_atomic();
+
+	/* input during the status read did not restart this work */
+	if (test_bit(PULSAR_ACTIVE, &shared->flags) &&
+	    !test_and_set_bit(PULSAR_MONITORING, &shared->flags))
+		schedule_delayed_work(&drvdata->status_work, 0);
+}
+
+/* called for every input report, keep it cheap */
+static void pulsar_input_activity(struct pulsar_shared *shared)
+{
+	unsigned long flags;
+
+	/* fast path: input already noted since the last status work run */
+	if (test_bit(PULSAR_ACTIVE, &shared->flags))
+		return;
+
+	set_bit(PULSAR_ACTIVE, &shared->flags);
+
+	if (test_and_set_bit(PULSAR_MONITORING, &shared->flags))
+		return;
+
+	spin_lock_irqsave(&shared->lock, flags);
+	if (shared->drvdata) {
+		/* run now, even if a later check is pending */
+		cancel_delayed_work(&shared->drvdata->status_work);
+		schedule_delayed_work(&shared->drvdata->status_work, 0);
+	}
+	spin_unlock_irqrestore(&shared->lock, flags);
+}
+
 static int pulsar_raw_event(struct hid_device *hdev,
 			    struct hid_report *report, u8 *data, int size)
 {
+	struct pulsar_iface *iface;
 	struct pulsar_data *drvdata;
 
-	drvdata = hid_get_drvdata(hdev);
-	if (!drvdata)
+	iface = hid_get_drvdata(hdev);
+	if (!iface)
 		return 0;
 
-	hid_dbg(hdev, "received raw event: %*ph\n", size, data);
+	drvdata = iface->drvdata;
+	if (drvdata)
+		hid_dbg(hdev, "received raw event: %*ph\n", size, data);
 
-	if (size != USB_PAYLOAD_LEN || data[0] != CMD_HID_REPORT_ID)
+	if (report->id != CMD_HID_REPORT_ID) {
+		pulsar_input_activity(iface->shared);
+		return 0;
+	}
+
+	if (!drvdata || size != USB_PAYLOAD_LEN ||
+	    data[0] != CMD_HID_REPORT_ID)
 		return 0;
 
 	if (data[1] != CMD_EVENT) {
@@ -557,6 +728,29 @@ static void model_atk(u8 *device_id, struct pulsar_data *drvdata)
 	}
 }
 
+/* wireless dongles, as opposed to mice connected by cable */
+static bool pulsar_is_wireless(u16 vid, u16 pid)
+{
+	static const struct {
+		u16 vid;
+		u16 pid;
+	} dongles[] = {
+		{ USB_VENDOR_ID_PULSAR, USB_DEVICE_ID_PULSAR_1KHZ },
+		{ USB_VENDOR_ID_PULSAR, USB_DEVICE_ID_PULSAR_4KHZ },
+		{ USB_VENDOR_ID_KYSONA, USB_DEVICE_ID_KYSONA_M600_DONGLE },
+		{ USB_VENDOR_ID_ATK, USB_DEVICE_ID_ATK_VXE_R1_SE_DONGLE },
+		{ USB_VENDOR_ID_ATK, USB_DEVICE_ID_ATK_Y9_ULTIMATE_DONGLE },
+		{ USB_VENDOR_ID_VXE, USB_DEVICE_ID_VXE_DRAGONFLY_R1_PRO_DONGLE },
+	};
+
+	for (size_t i = 0; i < ARRAY_SIZE(dongles); i++) {
+		if (dongles[i].vid == vid && dongles[i].pid == pid)
+			return true;
+	}
+
+	return false;
+}
+
 static void pulsar_init_work(struct work_struct *work)
 {
 	struct pulsar_data *drvdata;
@@ -623,6 +817,17 @@ register_battery:
 
 	atomic_set(&drvdata->device_verified, 1);
 	hid_info(hdev, "device verified, battery registered\n");
+
+	/* a wired device never changes battery level, nothing to monitor */
+	if (!drvdata->wireless)
+		return;
+
+	spin_lock_irq(&drvdata->shared->lock);
+	drvdata->shared->drvdata = drvdata;
+	spin_unlock_irq(&drvdata->shared->lock);
+
+	set_bit(PULSAR_MONITORING, &drvdata->shared->flags);
+	schedule_delayed_work(&drvdata->status_work, 0);
 }
 
 static int pulsar_probe(struct hid_device *hdev, const struct hid_device_id *id)
@@ -630,6 +835,7 @@ static int pulsar_probe(struct hid_device *hdev, const struct hid_device_id *id)
 	int ret;
 	struct usb_interface *intf;
 	struct usb_device *usbdev;
+	struct pulsar_iface *iface;
 	struct pulsar_data *drvdata;
 	struct hid_report *report_in;
 	struct hid_report *report_out;
@@ -644,6 +850,24 @@ static int pulsar_probe(struct hid_device *hdev, const struct hid_device_id *id)
 	}
 
 	intf = to_usb_interface(hdev->dev.parent);
+	usbdev = interface_to_usbdev(intf);
+
+	/* every interface reports input activity to the command interface */
+	iface = devm_kzalloc(&hdev->dev, sizeof(*iface), GFP_KERNEL);
+	if (!iface)
+		return -ENOMEM;
+
+	iface->shared = pulsar_shared_get(usbdev);
+	if (!iface->shared)
+		return -ENOMEM;
+
+	ret = devm_add_action_or_reset(&hdev->dev, pulsar_shared_put,
+				       iface->shared);
+	if (ret)
+		return ret;
+
+	hid_set_drvdata(hdev, iface);
+
 	report_in =
 	    hdev->report_enum[HID_INPUT_REPORT].report_id_hash[CMD_HID_REPORT_ID];
 	report_out =
@@ -660,18 +884,19 @@ static int pulsar_probe(struct hid_device *hdev, const struct hid_device_id *id)
 		return -ENOMEM;
 
 	drvdata->hdev = hdev;
+	drvdata->shared = iface->shared;
 	drvdata->type = id->driver_data;
+	drvdata->wireless = pulsar_is_wireless(hdev->vendor, hdev->product);
 
 	mutex_init(&drvdata->lock_cmd);
 	init_rwsem(&drvdata->lock_bat);
 
-	usbdev = interface_to_usbdev(intf);
-
 	spin_lock_init(&drvdata->raw_event_lock);
-	hid_set_drvdata(hdev, drvdata);
+	iface->drvdata = drvdata;
 	init_completion(&drvdata->response_ready);
 	INIT_WORK(&drvdata->power_uevent_work, power_uevent_work_handler);
 	INIT_DELAYED_WORK(&drvdata->init_work, pulsar_init_work);
+	INIT_DELAYED_WORK(&drvdata->status_work, status_work_handler);
 	drvdata->init_retries = INIT_RETRIES;
 
 	snprintf(drvdata->battery.name, sizeof(drvdata->battery.name),
@@ -701,9 +926,11 @@ err_open:
 
 static void pulsar_remove(struct hid_device *hdev)
 {
+	struct pulsar_iface *iface;
 	struct pulsar_data *drvdata;
 
-	drvdata = hid_get_drvdata(hdev);
+	iface = hid_get_drvdata(hdev);
+	drvdata = iface ? iface->drvdata : NULL;
 	if (!drvdata) {
 		hid_hw_stop(hdev);
 		return;
@@ -711,6 +938,13 @@ static void pulsar_remove(struct hid_device *hdev)
 
 	atomic_set(&drvdata->stopping, 1);
 	cancel_delayed_work_sync(&drvdata->init_work);
+
+	/* stop other interfaces from restarting status_work */
+	spin_lock_irq(&drvdata->shared->lock);
+	drvdata->shared->drvdata = NULL;
+	spin_unlock_irq(&drvdata->shared->lock);
+
+	cancel_delayed_work_sync(&drvdata->status_work);
 	cancel_work_sync(&drvdata->power_uevent_work);
 
 	/* wait for active device i/o (exec_cmd) */
